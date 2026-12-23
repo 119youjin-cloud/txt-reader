@@ -109,14 +109,14 @@
     position: relative;
     overflow: hidden;
   }
-  .file-input-hidden {
+  .file-input-overlay {
     position: absolute;
-    width: 1px;
-    height: 1px;
-    opacity: 0.01;
-    overflow: hidden;
-    clip-path: inset(50%);
-    pointer-events: none;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+    font-size: 100px;
   }
   .btn-open:active {
     transform: scale(0.97);
@@ -867,13 +867,14 @@
 </head>
 <body>
 
-<input type="file" id="fileInput" class="file-input-hidden" accept=".txt,text/plain,*/*">
-
 <!-- ===== Library Screen ===== -->
 <section id="libScreen" class="screen active">
   <header class="lib-header">
     <h1 class="lib-title">📖 문리더 텍뷰어</h1>
-    <label class="btn-open" for="fileInput" id="btnPickFile">+ TXT 열기</label>
+    <div class="btn-open" id="btnPickFile" role="button" aria-label="TXT 파일 열기">
+      <span>+ TXT 열기</span>
+      <input type="file" id="fileInput" class="file-input-overlay" accept="text/plain,.txt,*/*" aria-label="TXT 파일 선택">
+    </div>
   </header>
   <main class="lib-body">
     <div class="lib-container">
@@ -1196,21 +1197,32 @@
     } catch (e) {}
   }
 
-  // ===== IndexedDB for Book Content (supports huge novels!) =====
+  // ===== IndexedDB for Book Content (with timeout fallback for WebView) =====
   let dbPromise = null;
   function getDB() {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve) => {
       if (!window.indexedDB) { resolve(null); return; }
-      const req = indexedDB.open("mr_txt_reader_db", 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains("files")) {
-          db.createObjectStore("files", { keyPath: "id" });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const timer = setTimeout(() => done(null), 600);
+      try {
+        const req = indexedDB.open("mr_txt_reader_db", 1);
+        req.onupgradeneeded = () => {
+          try {
+            const db = req.result;
+            if (!db.objectStoreNames.contains("files")) {
+              db.createObjectStore("files", { keyPath: "id" });
+            }
+          } catch (e) {}
+        };
+        req.onsuccess = () => { clearTimeout(timer); done(req.result); };
+        req.onerror = () => { clearTimeout(timer); done(null); };
+        req.onblocked = () => { clearTimeout(timer); done(null); };
+      } catch (e) {
+        clearTimeout(timer);
+        done(null);
+      }
     });
     return dbPromise;
   }
@@ -1218,14 +1230,21 @@
   async function saveBookBlob(id, arrayBuffer, text) {
     memTexts.set(id, { buffer: arrayBuffer, text });
     const db = await getDB();
-    if (!db) return;
+    if (!db) {
+      // Fallback for WebViews without IndexedDB: persist small/medium texts directly
+      if (text && text.length < 400000) {
+        try { localStorage.setItem("mr_txt_" + id, text); } catch (e) {}
+      }
+      return;
+    }
     await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 1000);
       try {
         const tx = db.transaction("files", "readwrite");
         tx.objectStore("files").put({ id, buffer: arrayBuffer, text });
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (e) { resolve(); }
+        tx.oncomplete = () => { clearTimeout(timer); resolve(); };
+        tx.onerror = () => { clearTimeout(timer); resolve(); };
+      } catch (e) { clearTimeout(timer); resolve(); }
     });
   }
 
@@ -1235,32 +1254,47 @@
     }
     if (memTexts.has(id)) return memTexts.get(id);
     const db = await getDB();
-    if (!db) return null;
-    return await new Promise((resolve) => {
-      try {
-        const tx = db.transaction("files", "readonly");
-        const req = tx.objectStore("files").get(id);
-        req.onsuccess = () => {
-          const val = req.result || null;
-          if (val) memTexts.set(id, { buffer: val.buffer, text: val.text });
-          resolve(val);
-        };
-        req.onerror = () => resolve(null);
-      } catch (e) { resolve(null); }
-    });
+    if (db) {
+      const res = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 800);
+        try {
+          const tx = db.transaction("files", "readonly");
+          const req = tx.objectStore("files").get(id);
+          req.onsuccess = () => {
+            clearTimeout(timer);
+            const val = req.result || null;
+            if (val) memTexts.set(id, { buffer: val.buffer, text: val.text });
+            resolve(val);
+          };
+          req.onerror = () => { clearTimeout(timer); resolve(null); };
+        } catch (e) { clearTimeout(timer); resolve(null); }
+      });
+      if (res) return res;
+    }
+    try {
+      const txt = localStorage.getItem("mr_txt_" + id);
+      if (txt) {
+        const val = { buffer: null, text: txt };
+        memTexts.set(id, val);
+        return val;
+      }
+    } catch (e) {}
+    return null;
   }
 
   async function deleteBookBlob(id) {
     memTexts.delete(id);
+    try { localStorage.removeItem("mr_txt_" + id); } catch (e) {}
     const db = await getDB();
     if (!db) return;
     await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 800);
       try {
         const tx = db.transaction("files", "readwrite");
         tx.objectStore("files").delete(id);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (e) { resolve(); }
+        tx.oncomplete = () => { clearTimeout(timer); resolve(); };
+        tx.onerror = () => { clearTimeout(timer); resolve(); };
+      } catch (e) { clearTimeout(timer); resolve(); }
     });
   }
 
@@ -1653,30 +1687,55 @@
   document.getElementById("sheetBackdrop").addEventListener("click", closeSheets);
   document.querySelectorAll("[data-close-sheet]").forEach(b => b.addEventListener("click", closeSheets));
 
-  // ===== File Import =====
+  // ===== File Import (universal Android WebView safe) =====
+  function readFileAsArrayBuffer(file) {
+    if (file && typeof file.arrayBuffer === "function") {
+      return file.arrayBuffer();
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("파일 읽기 실패"));
+      reader.readAsArrayBuffer(file);
+    });
+  }
+
   document.getElementById("fileInput").addEventListener("change", async (ev) => {
     const file = ev.target.files && ev.target.files[0];
-    ev.target.value = "";
     if (!file) return;
-    const chosenEnc = document.getElementById("importEncSelect").value;
-    const buf = await file.arrayBuffer();
-    const { text, used } = decodeBuffer(buf, chosenEnc);
-    const id = "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    const title = file.name.replace(/\.txt$/i, "");
-    const meta = {
-      id,
-      title,
-      size: file.size,
-      encoding: used,
-      ratio: 0,
-      bookmarks: [],
-      updatedAt: Date.now()
-    };
-    await saveBookBlob(id, buf, text);
-    saveBookMeta(meta);
-    renderLibrary();
-    showToast(title + " 열었어요 (" + used + ")");
-    openBook(id);
+    try {
+      showToast("파일 여는 중...");
+      const chosenEnc = document.getElementById("importEncSelect").value;
+      const buf = await readFileAsArrayBuffer(file);
+      const { text, used } = decodeBuffer(buf, chosenEnc);
+      if (!text || !text.trim()) {
+        showToast("비어 있는 파일 같아요");
+        return;
+      }
+      const id = "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const title = (file.name || "소설").replace(/\.txt$/i, "");
+      const meta = {
+        id,
+        title,
+        size: file.size || buf.byteLength,
+        encoding: used,
+        ratio: 0,
+        bookmarks: [],
+        updatedAt: Date.now()
+      };
+      // Open immediately so user never waits on storage
+      memTexts.set(id, { buffer: buf, text });
+      saveBookMeta(meta);
+      renderLibrary();
+      await openBook(id);
+      showToast(title + " 열었어요 (" + used + ")");
+      // Save persistently in background
+      saveBookBlob(id, buf, text).catch(() => {});
+    } catch (err) {
+      showToast("열기 실패: " + ((err && err.message) ? err.message : "파일 형식 확인"));
+    } finally {
+      try { ev.target.value = ""; } catch (e) {}
+    }
   });
 
   // ===== Reader Interactions (Tap & Swipe, double-fire safe) =====
